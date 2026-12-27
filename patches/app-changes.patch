@@ -1,0 +1,418 @@
+diff --git a/EqualAI/Features/Actions/Sheet/PostCallActionSheetFactory.swift b/EqualAI/Features/Actions/Sheet/PostCallActionSheetFactory.swift
+index 9f7298ac..898c5f83 100644
+--- a/EqualAI/Features/Actions/Sheet/PostCallActionSheetFactory.swift
++++ b/EqualAI/Features/Actions/Sheet/PostCallActionSheetFactory.swift
+@@ -13,7 +13,7 @@ import Utilities
+ @MainActor
+ struct PostCallActionSheetFactory {
+     /// Fresh service per presentation — session state can't leak across pill taps.
+-    private let makeChatService: @MainActor () -> AssistantChatServiceProtocol
++    private var makeChatService: @MainActor () -> AssistantChatServiceProtocol
+     private let analytics: AnalyticsProtocol
+     /// Client-side mute execution for the mute_caller confirm CTA. Required —
+     /// a host that forgets it must not compile into a sheet that fakes mutes.
+@@ -35,7 +35,7 @@ struct PostCallActionSheetFactory {
+     /// Composer copy (`assistant_composer`), decoded once at the DI layer.
+     private let composerCopy: AssistantComposerCopy
+     /// Built per presentation like the chat service; nil renders without scrollback.
+-    private let makeHistoryService: (@MainActor () -> AssistantChatHistoryProviding)?
++    private var makeHistoryService: (@MainActor () -> AssistantChatHistoryProviding)?
+     /// `.whatsappReplyBranding` gate, resolved once at the DI layer.
+     private let isWhatsAppReplyBrandingEnabled: Bool
+     /// Asked per card, so a gate flip or debug override lands without a relaunch.
+@@ -44,10 +44,10 @@ struct PostCallActionSheetFactory {
+     /// The user's own first name for the WhatsApp footer, resolved once at the DI layer.
+     private let whatsAppFooterUserFirstName: String
+     /// Statsig `assistantChatVoiceInput`, resolved once here like the copy is.
+-    private let isVoiceInputEnabled: Bool
++    private var isVoiceInputEnabled: Bool
+     /// Fresh recorder per presentation, like the chat service — a hold must
+     /// never resume another sheet's capture.
+-    private let makeVoiceRecorder: (@MainActor () -> VoiceRecording)?
++    private var makeVoiceRecorder: (@MainActor () -> VoiceRecording)?
+     /// App-wide listener for CONVERSATIONS_UPDATED (the Conversations list), heard by every sheet next to its host's own.
+     private let onConversationsUpdated: ((String?) -> Void)?
+ 
+@@ -97,6 +97,18 @@ struct PostCallActionSheetFactory {
+         self.makeChatService = makeChatService
+     }
+ 
++    /// LOCAL BUILD: this factory with a scripted chat in place of the server's, for a chat
++    /// the server knows nothing about (a first-hello call is simulated). No scrollback and
++    /// no voice notes: both need the server.
++    func scripted(_ makeChatService: @escaping @MainActor () -> AssistantChatServiceProtocol) -> PostCallActionSheetFactory {
++        var copy = self
++        copy.makeChatService = makeChatService
++        copy.makeHistoryService = nil
++        copy.isVoiceInputEnabled = false
++        copy.makeVoiceRecorder = nil
++        return copy
++    }
++
+     /// `cards` comes from the host rather than the container: it carries the
+     /// host's own card copy and `AppRouter`, and sharing that one surface is what
+     /// makes a card read the same, and its CTA land in the same place, from the
+diff --git a/EqualAI/Features/Conversation/ConversationView.swift b/EqualAI/Features/Conversation/ConversationView.swift
+index 4f598fb7..dab61bb5 100644
+--- a/EqualAI/Features/Conversation/ConversationView.swift
++++ b/EqualAI/Features/Conversation/ConversationView.swift
+@@ -461,6 +461,8 @@ struct ConversationView: View {
+             Group {
+                 if viewModel.isFirstLaunch {
+                     Spacer()
++                } else if FirstHelloGate.shared.showsHomeDeck {
++                    firstHelloHome()
+                 } else if viewModel.showsEmptyState {
+                     // Carousel (applicable cards) pinned on top, empty-state message
+                     // always shown below — shares one code path with the populated list.
+@@ -562,13 +564,74 @@ struct ConversationView: View {
+         .animation(DSMotion.standard, value: viewModel.showMYA)
+     }
+ 
++    /// LOCAL BUILD: a new user's Home. The first-hello cards have the page to themselves:
++    /// the dashboard carousel stands down, and Meet Your Assistant is one of the cards.
++    /// The carousel only comes back as the cards go up into it, when a call arrives.
++    @ViewBuilder
++    private func firstHelloHome() -> some View {
++        let gate = FirstHelloGate.shared
++        VStack(spacing: DSSpacing.medium) {
++            if gate.isMovingUp {
++                homeBannerView()
++                    .zIndex(1)
++                    .transition(.opacity)
++            }
++            FirstHelloCards(people: gate.deck(assistant: firstHelloAssistant), gate: gate) { card in
++                chooseFirstHello(card)
++            }
++            // A call has come in: the cards shrink up into the carousel above them.
++            .scaleEffect(gate.isMovingUp ? 0.3 : 1, anchor: .top)
++            .offset(y: gate.isMovingUp ? -DSSize.fixed.pt240 : 0)
++            .opacity(gate.isMovingUp ? DSOpacity.hidden : DSOpacity.full)
++            // The heading and the cards keep together, in the middle of the room they have:
++            // what is spare is shared above the heading and under the cards, so the heading
++            // is never pinned to the top with a gap under it.
++            .frame(maxHeight: .infinity, alignment: .center)
++        }
++        .padding(.top, ConversationListSpacing.topContentMargin)
++        .padding(.bottom, DSSpacing.medium)
++    }
++
++    /// Meet Your Assistant as a card in the stack, with the dashboard card's own words.
++    /// Nil when the dashboard is not offering it.
++    private var firstHelloAssistant: FirstHelloPerson? {
++        guard let card = viewModel.presentedDashboardCards.first(where: { $0.type == .meetYourAssistant }) else { return nil }
++        return .assistant(
++            title: L10n.tr(card.content.title),
++            detail: L10n.tr(card.content.description),
++            cta: L10n.tr(card.content.cta)
++        )
++    }
++
++    /// A card's button. Meet Your Assistant does what its dashboard card does; a person
++    /// goes on the call stage. Invite a friend is shared from the card itself.
++    private func chooseFirstHello(_ card: FirstHelloPerson) {
++        switch card.kind {
++        case .assistant:
++            let cards = viewModel.presentedDashboardCards
++            let position = cards.firstIndex { $0.type == .meetYourAssistant } ?? 0
++            viewModel.handleDashboardCardTap(.meetYourAssistant, position: position, total: cards.count)
++        case .call, .favourites:
++            FirstHelloGate.shared.start(card)
++        case .invite:
++            break
++        }
++    }
++
+     @ViewBuilder
+     private func homeBannerView() -> some View {
+         let cards = viewModel.presentedDashboardCards
++        // LOCAL BUILD: once calls arrive, the first-hello deck is one card in this carousel.
++        let firstHello = FirstHelloGate.shared.showsCarouselCard
++            ? [AnyView(FirstHelloCarouselCard(gate: .shared).frame(maxHeight: .infinity))]
++            : []
+         VStack(spacing: DSSpacing.compact) {
+-            if !cards.isEmpty {
++            if !cards.isEmpty || !firstHello.isEmpty {
+                 DashboardCarousel(
+                     cards: cards,
++                    leadingCards: firstHello,
++                    // LOCAL BUILD: two carousels never move by themselves at once.
++                    isResting: FirstHelloGate.shared.showsHomeDeck && FirstHelloGate.shared.layout == .carousel,
+                     onTap: { type in
+                         let position = cards.firstIndex { $0.type == type } ?? 0
+                         viewModel.handleDashboardCardTap(type, position: position, total: cards.count)
+diff --git a/EqualAI/Features/Conversation/Views/DashboardCarousel/DashboardCarousel.swift b/EqualAI/Features/Conversation/Views/DashboardCarousel/DashboardCarousel.swift
+index 68d3616e..2c65d605 100644
+--- a/EqualAI/Features/Conversation/Views/DashboardCarousel/DashboardCarousel.swift
++++ b/EqualAI/Features/Conversation/Views/DashboardCarousel/DashboardCarousel.swift
+@@ -16,15 +16,37 @@ struct DashboardCarousel: View {
+     // MARK: - Properties
+ 
+     let cards: [DashboardCard]
++    /// LOCAL BUILD: extra cards shown after Meet Your Assistant (the first-hello card).
++    var leadingCards: [AnyView] = []
++    /// LOCAL BUILD: the first-hello carousel under this one is taking turns by itself, so this one holds still.
++    var isResting = false
+     let onTap: (DashboardCardType) -> Void
+     let onDismiss: (DashboardCardType) -> Void
+ 
+     // MARK: - Body
+ 
+     var body: some View {
+-        // Auto-scroll only kicks in for 2+ cards (single card stays put).
+-        CardPagerView(autoScrollInterval: 4, cards: cardViews)
+-            .frame(height: DSSize.fixed.pt200)
++        // LOCAL BUILD: while the first-hello card is in, the carousel opens on it and rests there.
++        CardPagerView(
++            autoScrollInterval: leadingCards.isEmpty && !isResting ? 4 : nil,
++            initialPage: leadingCards.isEmpty ? 0 : insertionIndex,
++            cards: allCards
++        )
++        // A card joining starts the pager again, so it is the one showing.
++        // Resting or not is read when the pager starts, so a change starts it again too.
++        .id("\(leadingCards.count) \(isResting)")
++        .frame(height: DSSize.fixed.pt200)
++    }
++
++    /// The extra card goes straight after Meet Your Assistant, or first when that card is absent.
++    private var insertionIndex: Int {
++        cards.firstIndex { $0.type == .meetYourAssistant }.map { $0 + 1 } ?? 0
++    }
++
++    private var allCards: [AnyView] {
++        var all = cardViews
++        all.insert(contentsOf: leadingCards, at: min(insertionIndex, all.count))
++        return all
+     }
+ 
+     // MARK: - Subviews
+diff --git a/EqualAI/Features/ConversationTimeline/ConversationTimelineComposer.swift b/EqualAI/Features/ConversationTimeline/ConversationTimelineComposer.swift
+index 77fc0bee..80d74a68 100644
+--- a/EqualAI/Features/ConversationTimeline/ConversationTimelineComposer.swift
++++ b/EqualAI/Features/ConversationTimeline/ConversationTimelineComposer.swift
+@@ -41,15 +41,20 @@ enum ConversationTimelineComposer {
+         coordinator: ScreenCoordinator
+     ) -> ConversationTimelineViewModel {
+         let repository = ConversationTimelineRepositoryImpl(networking: environment.core.networking)
++        // LOCAL BUILD: a first-hello call is simulated, so its chat is served from the
++        // app. Nil for every other chat, which leaves the server-backed use cases in place.
++        let firstHello = FirstHelloChatSource(callerId: input.record.callerId)
+         return ConversationTimelineViewModel(
+             input: input,
+             deps: ConversationTimelineDependencies(
+-                fetchTimeline: DefaultFetchTimelineUseCase(repository: repository),
+-                updateReadState: DefaultUpdateReadStateUseCase(repository: repository),
++                fetchTimeline: firstHello ?? DefaultFetchTimelineUseCase(repository: repository) as FetchTimelineUseCase,
++                updateReadState: firstHello ?? DefaultUpdateReadStateUseCase(repository: repository) as UpdateReadStateUseCase,
+                 submitFeedback: DefaultSubmitFeedbackUseCase(repository: repository),
+                 submitDetailedFeedback: DefaultSubmitDetailedFeedbackUseCase(repository: repository),
+-                muteCaller: DefaultMuteCallerUseCase(repository: repository),
+-                actionSheetFactory: environment.actionSheetFactory,
++                muteCaller: firstHello ?? DefaultMuteCallerUseCase(repository: repository) as MuteCallerUseCase,
++                actionSheetFactory: firstHello == nil
++                    ? environment.actionSheetFactory
++                    : environment.actionSheetFactory.scripted { FirstHelloInstructionChat() },
+                 // One per screen: the panel's capture is this view model's alone.
+                 voiceRecorder: AVVoiceRecorder(),
+                 audioDownload: DefaultTimelineAudioDownloadService(
+diff --git a/EqualAI/Features/ConversationTimeline/ConversationTimelineViewModel.swift b/EqualAI/Features/ConversationTimeline/ConversationTimelineViewModel.swift
+index 0828a449..074da687 100644
+--- a/EqualAI/Features/ConversationTimeline/ConversationTimelineViewModel.swift
++++ b/EqualAI/Features/ConversationTimeline/ConversationTimelineViewModel.swift
+@@ -547,6 +547,9 @@ final class ConversationTimelineViewModel: BaseViewModel {
+         if let entryAction = callerInfoRecord.entryPostCallAction {
+             Task { @MainActor in
+                 try? await Task.sleep(for: .milliseconds(400))
++                // LOCAL BUILD: a first-hello chat opens under the call screen, and a sheet
++                // asked for while that screen is still leaving is dropped. Wait for it to go.
++                await FirstHelloGate.shared.callScreenGone()
+                 // The tap happened on the home list or Global MYA, so the session belongs to that surface, not here.
+                 handlePostCallAction(entryAction, entrySource: callerInfoRecord.entryChipSource)
+                 // No sheet opened for it — the held panel must not stay hidden.
+@@ -1209,7 +1212,11 @@ final class ConversationTimelineViewModel: BaseViewModel {
+         // that is call history from the record, not an action. Gated
+         // off, the dedup set and the watermark are left untouched rather than
+         // advanced past cards that were never shown.
+-        let pageCards = config.actions.isEnabled ? page.completedActionCards : []
++        // LOCAL BUILD: a first-hello chat is served from the app and its cards are the
++        // point of it (the message that was sent, the instruction that was saved), so
++        // they show whatever the actions switch says. Every other chat is untouched.
++        let isFirstHello = callerInfoRecord.callerId.hasPrefix(FirstHelloCall.prefix)
++        let pageCards = config.actions.isEnabled || isFirstHello ? page.completedActionCards : []
+         // An edited scheduled call comes back with its `card_id`: replace it in place, never append a second copy. Scheduled calls only — an AI-call card redrawn here would skip its unanswered-call bookkeeping.
+         let changedCards = redrawsChangedCards
+             ? redrawChangedCards(pageCards.filter { $0.kind == .scheduledCall && seenCardIds.contains($0.id) })
+diff --git a/EqualAI/Features/ConversationTimeline/Rows/Views/ChatRowPalette.swift b/EqualAI/Features/ConversationTimeline/Rows/Views/ChatRowPalette.swift
+index 638bbd66..d340ecc3 100644
+--- a/EqualAI/Features/ConversationTimeline/Rows/Views/ChatRowPalette.swift
++++ b/EqualAI/Features/ConversationTimeline/Rows/Views/ChatRowPalette.swift
+@@ -87,7 +87,9 @@ enum ChatRowPalette {
+ 
+     static let waveformPlayed = DSColors.button.primary
+     static let waveformTrack = DSColors.component.conversationTimeline.gray78
+-    static let audioSurface = DSColors.button.disabled
++    /// DS `color.component.timeline.audio-surface` (#F2F2F2 light, #3C3C3C dark). It was
++    /// drawn with `button.disabled` (#DDDDDD / #444444), which read too dark.
++    static let audioSurface = DSColors.component.timelineAudio.surface
+ 
+     // MARK: - Live call status band
+ 
+diff --git a/EqualAI/Features/MainTab/MainTabView.swift b/EqualAI/Features/MainTab/MainTabView.swift
+index 402c722d..8ee8bf3b 100644
+--- a/EqualAI/Features/MainTab/MainTabView.swift
++++ b/EqualAI/Features/MainTab/MainTabView.swift
+@@ -54,6 +54,8 @@ struct MainTabView: View {
+     @State private var profileTabIcon: UIImage?
+     /// The Global MYA sheet — presented from the assistant tab acting as a button.
+     @State private var showsGlobalMYA = false
++    /// LOCAL BUILD: the new-user experience; `active` is the call on the stage.
++    @Bindable private var firstHello = FirstHelloGate.shared
+     /// The actions chat the MYA sheet asked for, held until that sheet finishes
+     /// closing — presenting into a dismissing sheet drops the presentation.
+     @State private var pendingGlobalMYAChat: PostCallActionSheetContext?
+@@ -148,6 +150,35 @@ struct MainTabView: View {
+             }
+             .overlay { globalMYAVoiceSurface }
+             .overlay(alignment: .bottom) { globalMYAVoiceHintLabel }
++            // LOCAL BUILD: the first-hello cards still to do, over a dimmed Home.
++            .overlay {
++                if firstHello.isOverlayOpen {
++                    FirstHelloOverlay(gate: firstHello)
++                }
++            }
++            // LOCAL BUILD: Settings can replay the onboarding's welcome before the cards arrive.
++            .overlay {
++                if firstHello.isWelcoming {
++                    FirstHelloWelcome(
++                        name: profileViewModel.userName.split(separator: " ").first.map(String.init) ?? "Shubham"
++                    ) {
++                        firstHello.welcomeFinished()
++                    }
++                    .transition(.opacity)
++                }
++            }
++            .onChange(of: firstHello.chatsRequestCount) { router.selectedTab = .chats }
++            // LOCAL BUILD: "Add your own instruction", one step at a time. First back to the
++            // Chats page: the tab changes under the call screen, and the call screen comes
++            // away to show it. The conversation opens from there once that screen has gone.
++            .onChange(of: firstHello.openChatCount) {
++                router.selectedTab = .chats
++                if let person = firstHello.active {
++                    firstHello.close(person, isCallDone: true)
++                } else {
++                    openFirstHelloChat()
++                }
++            }
+             .task { bindGlobalMYAVoiceNote() }
+             // The shell itself went (logout, auth swap, root replacement): no `onChange` below can fire, and a hold in flight would hold the recorder and the audio session with no host left.
+             .onDisappear {
+@@ -196,6 +227,23 @@ struct MainTabView: View {
+             .sheet(item: $globalMYAChatContext) { context in
+                 PostCallActionSheetScreen { makeGlobalMYAChatViewModel?(context) }
+             }
++            // LOCAL BUILD: the first-hello call stage, opened from a card on Home.
++            .fullScreenCover(
++                item: $firstHello.active,
++                onDismiss: {
++                    firstHello.callScreenCleared()
++                    openFirstHelloChat()
++                },
++                content: { person in
++                    FirstHelloExperience(
++                        userName: profileViewModel.userName.split(separator: " ").first.map(String.init) ?? "Shubham",
++                        person: person,
++                        startingAt: firstHello.launchStep ?? .rehearsal,
++                        onClose: { firstHello.close(person, isCallDone: $0) }
++                    )
++                }
++            )
++            .onAppear { firstHello.openLaunchStepIfAsked() }
+             .onAppear {
+                 // Debug hook: lets automation verify the sheet without a tap.
+                 if isGlobalMYAEnabled, ProcessInfo.processInfo.arguments.contains("-openGlobalMYA") {
+@@ -487,6 +535,17 @@ struct MainTabView: View {
+         )
+     }
+ 
++    /// LOCAL BUILD: the second step of "Add your own instruction". The Chats page is on
++    /// screen now; after a beat on it, the person's conversation opens from it as a tap
++    /// on a row would. Its instruction sheet follows by itself.
++    private func openFirstHelloChat() {
++        guard let record = firstHello.takeChatToOpen() else { return }
++        Task { @MainActor in
++            try? await Task.sleep(for: .milliseconds(450))
++            router.push(.timeline(record: record), to: .chats)
++        }
++    }
++
+     /// A released hold goes straight to the chat, which shows the clip uploading
+     /// and the reply arriving — the hub is skipped, the capture already happened.
+     private func bindGlobalMYAVoiceNote() {
+diff --git a/EqualAI/Features/Settings/SettingsView.swift b/EqualAI/Features/Settings/SettingsView.swift
+index df926769..fd3aecb3 100644
+--- a/EqualAI/Features/Settings/SettingsView.swift
++++ b/EqualAI/Features/Settings/SettingsView.swift
+@@ -145,6 +145,8 @@ struct SettingsView: View {
+         if viewModel.showsDeveloperTools {
+             section("Developer") {
+                 groupCard(debugRows)
++                // LOCAL BUILD: switch for the new-user experience ("First hello").
++                FirstHelloDeveloperCard()
+             }
+         }
+     }
+diff --git a/EqualAI/Features/Subscription/Views/CardPagerView.swift b/EqualAI/Features/Subscription/Views/CardPagerView.swift
+index 85f11292..383f0ade 100644
+--- a/EqualAI/Features/Subscription/Views/CardPagerView.swift
++++ b/EqualAI/Features/Subscription/Views/CardPagerView.swift
+@@ -20,6 +20,8 @@ struct CardPagerView: View {
+     @State private var currentPage: Int = 0
+ 
+     /// Fraction of the next card visible (0.0 – 1.0). Default 0.03 = 3%.
++    /// LOCAL BUILD: the card the pager moves to once it is on screen.
++    private var initialPage = 0
+     let peekPercent: CGFloat
+ 
+     /// The cards to display in the pager.
+@@ -41,7 +43,9 @@ struct CardPagerView: View {
+     }
+ 
+     /// Array-based init for dynamic card lists that can't go through `@CardBuilder`.
+-    init(peekPercent: CGFloat = 0.03, autoScrollInterval: TimeInterval? = nil, cards: [AnyView]) {
++    /// `initialPage` (LOCAL BUILD) opens the pager on a card other than the first.
++    init(peekPercent: CGFloat = 0.03, autoScrollInterval: TimeInterval? = nil, initialPage: Int = 0, cards: [AnyView]) {
++        self.initialPage = initialPage
+         self.peekPercent = peekPercent
+         self.autoScrollInterval = autoScrollInterval
+         self.cards = cards
+@@ -106,6 +110,12 @@ struct CardPagerView: View {
+         }
+         .padding(.vertical, DSSpacing.compact)
+         .onAppear { startAutoScroll() }
++        // The scroll view only honours a position set after its first layout.
++        .task {
++            guard initialPage > 0, initialPage < cards.count else { return }
++            try? await Task.sleep(for: .milliseconds(250))
++            withAnimation(DSMotion.standard) { currentPage = initialPage }
++        }
+         .onDisappear { stopAutoScroll() }
+         // Reset the interval on any page change (manual swipe pauses a full
+         // cycle) and whenever the card set changes (e.g. a permission granted).
+diff --git a/Packages/Infrastructure/DesignSystem/Sources/DSComponents/Views/Background/PatternedBackground.swift b/Packages/Infrastructure/DesignSystem/Sources/DSComponents/Views/Background/PatternedBackground.swift
+index 784f4078..46a2b459 100644
+--- a/Packages/Infrastructure/DesignSystem/Sources/DSComponents/Views/Background/PatternedBackground.swift
++++ b/Packages/Infrastructure/DesignSystem/Sources/DSComponents/Views/Background/PatternedBackground.swift
+@@ -36,9 +36,10 @@ public struct PatternedBackground: View {
+     public init(
+         tileSize: CGSize = CGSize(width: 392, height: 446),
+         mode: TileMode = .seamless,
+-        // The artwork is only ~3% opaque at its densest, so neither side can
+-        // afford to dim the tint further — both run at full opacity.
+-        tint: Color = DSColors.fill.strong
++        // The artwork is only a few percent opaque at its densest, so the tint has to
++        // run near full strength or the pattern disappears: `fill.strong` (20–30%)
++        // left it invisible. The doodle background has its own tint for that reason.
++        tint: Color = DSColors.component.doodleBackground.tint
+     ) {
+         image = .Decor.doodlePattern
+         self.tileSize = tileSize
